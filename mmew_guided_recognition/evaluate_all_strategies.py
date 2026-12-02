@@ -1,11 +1,9 @@
 import os
-import json
 import torch
 import torch.nn as nn
 import numpy as np
 import matplotlib.pyplot as plt
-from torch.utils.data import DataLoader, Dataset
-from sklearn.model_selection import train_test_split
+from torch.utils.data import DataLoader
 from sklearn.metrics import f1_score, accuracy_score
 
 from config.config import Config
@@ -16,71 +14,7 @@ from models.macro_guided_model import MacroGuidedModel
 from losses.micro_losses import ContrastiveWindowLoss, TemporalConsistencyLoss
 
 
-# --- 1. Baseline Model Architecture & Dataset ---
-class BaselineLSTMModel(nn.Module):
-    def __init__(self): 
-        super().__init__()
-        self.lstm = nn.LSTM(
-            input_size=1050, 
-            hidden_size=256, 
-            num_layers=2, 
-            batch_first=True, 
-            dropout=0.3, 
-            bidirectional=True
-        )
-        self.linear = nn.Linear(512, 6)
-        
-    def forward(self, x):
-        x, _ = self.lstm(x)
-        x = self.linear(x[:, -1, :])
-        return x    
-
-class BaselineDataset(Dataset):
-    def __init__(self, X, y):
-        self.X = torch.tensor(X, dtype=torch.float32)
-        self.y = torch.tensor(y, dtype=torch.long)
-
-    def __len__(self):
-        return len(self.X)
-
-    def __getitem__(self, idx):
-        return self.X[idx], self.y[idx]
-
-
-def evaluate_baseline_metrics():
-    """Evaluates the macro-only baseline using its 1050d combined features."""
-    json_path = "../MMEW_Macro_Pipeline(Baseline)/Combined_MMEW_1050d.json"
-    checkpoint_path = "../MMEW_Macro_Pipeline(Baseline)/best_model_mmew.pth"
-
-    if not os.path.exists(json_path) or not os.path.exists(checkpoint_path):
-        print("[Warning] Baseline files not found. Skipping baseline evaluation.")
-        return None, None
-
-    with open(json_path, 'r') as f:
-        data = json.load(f)
-
-    X = data['features']
-    y = data['labels']
-    test_size = int(len(X) * 0.2)
-    _, X_test, _, y_test = train_test_split(X, y, test_size=test_size, random_state=50, stratify=y)
-
-    test_loader = DataLoader(BaselineDataset(X_test, y_test), batch_size=16)
-    net = BaselineLSTMModel().to(Config.DEVICE)
-    net.load_state_dict(torch.load(checkpoint_path, map_location=Config.DEVICE))
-    net.eval()
-
-    preds, targets = [], []
-    with torch.no_grad():
-        for x, t in test_loader:
-            x, t = x.to(Config.DEVICE), t.to(Config.DEVICE)
-            outputs = net(x)
-            predicted = torch.argmax(outputs, dim=1)
-            preds.extend(predicted.cpu().numpy())
-            targets.extend(t.cpu().numpy())
-
-    return accuracy_score(targets, preds), f1_score(targets, preds, average='macro')
-
-
+# --- 1. Strategy 1: Two-Stage Training ---
 def run_strategy_1(train_loader, val_loader, vit):
     """Strategy 1: Pretrain micro-encoder, freeze it, train full macro-guided model."""
     print("\n" + "="*60)
@@ -115,7 +49,7 @@ def run_strategy_1(train_loader, val_loader, vit):
             optimizer_micro.step()
             total_loss += loss.item()
 
-        avg_loss = total_loss / len(micro_loader)
+        avg_loss = total_loss / len(micro_loader) if len(micro_loader) > 0 else 0.0
         strat1_micro_losses.append(avg_loss)
         print(f"Epoch [{epoch+1:02d}/{Config.EPOCHS_PRETRAIN}] | Micro Pretrain Loss: {avg_loss:.4f}")
 
@@ -154,7 +88,7 @@ def run_strategy_1(train_loader, val_loader, vit):
             correct += (preds == y).sum().item()
             total += y.size(0)
 
-        t_acc = correct / total
+        t_acc = correct / total if total > 0 else 0.0
         t_loss = train_loss / len(train_loader)
 
         guided_model_s1.eval()
@@ -172,7 +106,7 @@ def run_strategy_1(train_loader, val_loader, vit):
                 v_correct += (preds == y).sum().item()
                 v_total += y.size(0)
 
-        v_acc = v_correct / v_total
+        v_acc = v_correct / v_total if v_total > 0 else 0.0
         v_loss = val_loss / len(val_loader)
 
         s1_train_losses.append(t_loss)
@@ -196,6 +130,7 @@ def run_strategy_1(train_loader, val_loader, vit):
     }
 
 
+# --- 2. Strategy 2: Joint End-to-End Training ---
 def run_strategy_2(train_loader, val_loader, vit):
     """Strategy 2: Jointly train micro-encoder and full model end-to-end."""
     print("\n" + "="*60)
@@ -238,7 +173,7 @@ def run_strategy_2(train_loader, val_loader, vit):
             correct += (preds == y).sum().item()
             total += y.size(0)
 
-        t_acc = correct / total
+        t_acc = correct / total if total > 0 else 0.0
         t_loss = train_loss / len(train_loader)
 
         micro_encoder_s2.eval()
@@ -257,7 +192,7 @@ def run_strategy_2(train_loader, val_loader, vit):
                 v_correct += (preds == y).sum().item()
                 v_total += y.size(0)
 
-        v_acc = v_correct / v_total
+        v_acc = v_correct / v_total if v_total > 0 else 0.0
         v_loss = val_loss / len(val_loader)
 
         s2_train_losses.append(t_loss)
@@ -280,6 +215,7 @@ def run_strategy_2(train_loader, val_loader, vit):
     }
 
 
+# --- 3. Plotting & Comparative Summary ---
 def plot_curves(history_s1, history_s2):
     """Generates and saves train/test loss and accuracy curves."""
     fig, axes = plt.subplots(2, 2, figsize=(14, 10))
@@ -321,19 +257,14 @@ def plot_curves(history_s1, history_s2):
 
 
 def evaluate_comparative_summary(val_loader, vit):
-    """Evaluates Strategy 1 vs Strategy 2 vs Baseline."""
+    """Evaluates Strategy 1 vs Strategy 2."""
     print("\n" + "="*65)
-    print("FINAL EVALUATION: Strategy 1 vs Strategy 2 vs Macro-Only Baseline")
+    print("FINAL EVALUATION: Strategy 1 vs Strategy 2")
     print("="*65)
 
     results = {}
 
-    # --- 1. Evaluate Baseline Model ---
-    b_acc, b_f1 = evaluate_baseline_metrics()
-    if b_acc is not None:
-        results["Baseline (ShuffleNet + LSTM 1050d)"] = {"Accuracy": b_acc, "Macro_F1": b_f1}
-
-    # --- 2. Evaluate Strategy 1 Model ---
+    # --- 1. Evaluate Strategy 1 Model ---
     if os.path.exists("guided_model_strategy1_best.pth") and os.path.exists("micro_encoder_strategy1_best.pth"):
         model_s1 = MacroGuidedModel(num_classes=Config.NUM_CLASSES).to(Config.DEVICE)
         micro_s1 = MotionMicroEncoder().to(Config.DEVICE)
@@ -357,7 +288,7 @@ def evaluate_comparative_summary(val_loader, vit):
         f1 = f1_score(targets, preds, average="macro")
         results["Strategy 1 (Frozen Micro Branch)"] = {"Accuracy": acc, "Macro_F1": f1}
 
-    # --- 3. Evaluate Strategy 2 Model ---
+    # --- 2. Evaluate Strategy 2 Model ---
     if os.path.exists("guided_model_strategy2_best.pth") and os.path.exists("micro_encoder_strategy2_best.pth"):
         model_s2 = MacroGuidedModel(num_classes=Config.NUM_CLASSES).to(Config.DEVICE)
         micro_s2 = MotionMicroEncoder().to(Config.DEVICE)
@@ -383,7 +314,7 @@ def evaluate_comparative_summary(val_loader, vit):
 
     # --- Display Comparison Table ---
     print("\n" + "="*65)
-    print(f"{'Model / Strategy':<35} | {'Accuracy':<10} | {'Macro F1':<10}")
+    print(f"{'Strategy':<35} | {'Accuracy':<10} | {'Macro F1':<10}")
     print("="*65)
     for model_name, metrics in results.items():
         print(f"{model_name:<35} | {metrics['Accuracy']*100:6.2f}%    | {metrics['Macro_F1']:8.4f}")
